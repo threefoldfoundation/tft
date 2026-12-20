@@ -261,9 +261,8 @@ func (bridge *Bridge) Start(ctx context.Context) error {
 				}
 			}()
 		}
-		// TODO bug: currentblock is not taken into account and if it would be passed,
-		// blocks in past don't work anyway so if the chain progressed between getting the current block
-		// and the start of the watching, events are lost if there are any.
+		// SubscribeWithdraw scans from currentBlock up to the head before it starts watching,
+		// so events in blocks mined in between are not lost.
 		go func() {
 			err := bridge.bridgeContract.SubscribeWithdraw(withdrawChan, currentBlock)
 			if err != nil {
