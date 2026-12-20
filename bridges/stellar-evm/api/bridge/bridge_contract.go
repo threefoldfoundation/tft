@@ -200,13 +200,30 @@ func (bridge *BridgeContract) Loop(ch chan<- *types.Header) {
 	log.Error("Bridge state update loop ended")
 }
 
+// watchOptsFromHead returns watch options that start at the current chain head, together with that head.
+// A nil Start makes the ethclient send fromBlock 0x0, which a node that pruned its pre-merge history
+// rejects with "pruned history unavailable". A log subscription only delivers new events anyway.
+func (bridge *BridgeContract) watchOptsFromHead() (*bind.WatchOpts, uint64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	head, err := bridge.ethc.BlockNumber(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	return &bind.WatchOpts{Context: context.Background(), Start: &head}, head, nil
+}
+
 // SubscribeTransfers subscribes to new Transfer events on the given contract. This call blocks
 // and prints out info about any transfer as it happened
 func (bridge *BridgeContract) SubscribeTransfers() error {
 	sink := make(chan *tokenv1.TokenTransfer)
-	opts := &bind.WatchOpts{Context: context.Background(), Start: nil}
 
 	sub := event.Resubscribe(backOffMax, func(ctx context.Context) (event.Subscription, error) {
+		opts, _, err := bridge.watchOptsFromHead()
+		if err != nil {
+			log.Error("Failed to get the current block for the transfer subscription", "err", err)
+			return nil, err
+		}
 		sub, err := bridge.tftContract.filter.WatchTransfer(opts, sink, nil, nil)
 		if err != nil {
 			log.Error("Failed to subscribe to transfer events", "err", err)
@@ -230,9 +247,13 @@ func (bridge *BridgeContract) SubscribeTransfers() error {
 // and prints out info about any mint as it happened
 func (bridge *BridgeContract) SubscribeMint() error {
 	sink := make(chan *tokenv1.TokenMint)
-	opts := &bind.WatchOpts{Context: context.TODO(), Start: nil}
 
 	sub := event.Resubscribe(backOffMax, func(ctx context.Context) (event.Subscription, error) {
+		opts, _, err := bridge.watchOptsFromHead()
+		if err != nil {
+			log.Error("Failed to get the current block for the mint subscription", "err", err)
+			return nil, err
+		}
 		sub, err := bridge.tftContract.filter.WatchMint(opts, sink, nil, nil)
 		if err != nil {
 			log.Error("Failed to subscribe to transfer events", "err", err)
@@ -304,15 +325,29 @@ func (w WithdrawEvent) BlockHeight() uint64 {
 func (bridge *BridgeContract) SubscribeWithdraw(wc chan<- WithdrawEvent, startHeight uint64) error {
 	log.Info("Subscribing to withdraw events", "start height", startHeight)
 	sink := make(chan *tokenv1.TokenWithdraw)
-	//TODO: bug: startHeight is not taken into account but a test in another program shows it does not work anyway
-	watchOpts := &bind.WatchOpts{Context: context.TODO(), Start: nil}
 
+	// A log subscription only delivers events from the moment it is opened. Each time it is (re)opened,
+	// first scan the blocks from scanFrom up to the current head, so withdraws made while the node was
+	// unreachable are not lost. Events seen twice are harmless: the withdraw loop keys them by tx hash
+	// and the Stellar payment is skipped when a transaction with the same memo already exists.
+	scanFrom := startHeight
 	sub := event.Resubscribe(backOffMax, func(ctx context.Context) (event.Subscription, error) {
+		watchOpts, head, err := bridge.watchOptsFromHead()
+		if err != nil {
+			log.Error("Failed to get the current block for the withdraw subscription", "err", err)
+			return nil, err
+		}
+		if scanFrom < head {
+			if err := bridge.FilterWithdraw(wc, scanFrom, head); err != nil {
+				return nil, err
+			}
+		}
 		sub, err := bridge.WatchWithdraw(watchOpts, sink, nil)
 		if err != nil {
 			log.Error("Subscribing to withdraw events failed", "err", err)
 			return nil, err
 		}
+		scanFrom = head
 		return sub, nil
 	})
 
