@@ -214,6 +214,13 @@ func (bridge *Bridge) Start(ctx context.Context) error {
 	// - Monitor the Bridge Stellar account and initiate Minting transactions accordingly
 	// - Monitor the Contract for Withdrawal events and initiate a Withdrawal transaction accordingly
 	if !bridge.config.Follower {
+		// Decide where to start watching withdraws before anything else starts, so a bad
+		// start height stops the bridge before it mints or pays out.
+		withdrawStart, err := bridge.withdrawStartHeight(ctx)
+		if err != nil {
+			return err
+		}
+
 		// Scan bridge account for outgoing transactions to avoid double withdraws or refunds
 		if err := bridge.wallet.ScanBridgeAccount(); err != nil {
 			panic(err)
@@ -227,45 +234,11 @@ func (bridge *Bridge) Start(ctx context.Context) error {
 			}
 		}()
 
-		// Sync up any withdrawals made if the blockheight is manually set
-		// to a previous value
-		currentBlock, err := bridge.bridgeContract.ethc.BlockNumber(ctx)
-		if err != nil {
-			return err
-		}
-
-		var lastHeight uint64
-		// If the user provides a height to rescan from, use that
-		// Otherwise use the saved height in the persistency file
-		if bridge.config.RescanFromHeight > 0 {
-			lastHeight = uint64(bridge.config.RescanFromHeight) - EthBlockDelay
-		} else {
-			height, err := bridge.blockPersistency.GetHeight()
-			if err != nil {
-				return err
-			}
-			// if the saved height is 0, just use current block
-			if height.LastHeight == 0 {
-				lastHeight = currentBlock
-			}
-			if height.LastHeight > EthBlockDelay {
-				lastHeight = height.LastHeight - EthBlockDelay
-			}
-		}
-
-		if lastHeight < currentBlock {
-			// todo filter logs
-			go func() {
-				if err := bridge.bridgeContract.FilterWithdraw(withdrawChan, lastHeight, currentBlock); err != nil {
-					panic(err)
-				}
-			}()
-		}
-		// SubscribeWithdraw scans from currentBlock up to the head before it starts watching,
-		// so events in blocks mined in between are not lost.
+		// Watch withdraws: SubscribeWithdraw first scans from withdrawStart up to the head, then keeps
+		// watching and scans again after every reconnect.
 		go func() {
-			err := bridge.bridgeContract.SubscribeWithdraw(withdrawChan, currentBlock)
-			if err != nil {
+			err := bridge.bridgeContract.SubscribeWithdraw(ctx, withdrawChan, withdrawStart)
+			if err != nil && ctx.Err() == nil {
 				panic(err)
 			}
 		}()
@@ -321,9 +294,13 @@ func (bridge *Bridge) Start(ctx context.Context) error {
 
 				}
 
-				err = bridge.blockPersistency.SaveHeight(head.Number.Uint64())
-				if err != nil {
-					log.Error("error occured saving blockheight", "error", err)
+				// Only save the height while withdraws are watched live and caught up: during a catch-up
+				// scan the saved height has to stay where the scan started, so a restart scans again.
+				if bridge.config.Follower || bridge.bridgeContract.WithdrawsLive() {
+					err = bridge.blockPersistency.SaveHeight(heightToSave(head.Number.Uint64(), txMap))
+					if err != nil {
+						log.Error("error occured saving blockheight", "error", err)
+					}
 				}
 				bridge.mut.Unlock()
 			case <-ctx.Done():
@@ -333,6 +310,34 @@ func (bridge *Bridge) Start(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// withdrawStartHeight returns the block to start scanning withdraws from, see withdrawStart.
+// It refuses a start height older than MaxWithdrawAge: double payouts are prevented by the bridge
+// account history on Horizon, which does not reach back that far on public servers.
+func (bridge *Bridge) withdrawStartHeight(ctx context.Context) (uint64, error) {
+	currentBlock, err := bridge.bridgeContract.blockNumber(ctx)
+	if err != nil {
+		return 0, err
+	}
+	height, err := bridge.blockPersistency.GetHeight()
+	if err != nil {
+		return 0, err
+	}
+	start, err := withdrawStart(currentBlock, height.LastHeight, bridge.config.RescanFromHeight)
+	if err != nil {
+		return 0, err
+	}
+
+	if start < currentBlock {
+		if err := bridge.bridgeContract.CheckWithdrawBlockAge(ctx, start); err != nil {
+			if errors.Is(err, ErrWithdrawTooOld) {
+				return 0, fmt.Errorf("not scanning withdraws from height %d, set --rescanHeight to a block of at most %d days ago and handle older withdraws manually: %w", start, int(MaxWithdrawAge.Hours()/24), err)
+			}
+			return 0, fmt.Errorf("checking the age of withdraw start block %d: %w", start, err)
+		}
+	}
+	return start, nil
 }
 
 func (bridge *Bridge) withdraw(ctx context.Context, we WithdrawEvent) (err error) {

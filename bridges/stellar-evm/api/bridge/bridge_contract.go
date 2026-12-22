@@ -3,9 +3,11 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -44,6 +46,9 @@ type BridgeContract struct {
 	balance *big.Int      // The current balance of the bridge (note: ethers only!)
 	nonce   uint64        // Current pending nonce of the bridge
 	price   *big.Int      // Current gas price to issue funds with
+
+	lastHead      atomic.Uint64 // Number of the last head received from the node
+	withdrawsLive atomic.Bool   // True while the withdraw subscription is open and caught up
 
 	lock sync.RWMutex // Lock protecting the bridge's internals
 }
@@ -195,22 +200,46 @@ func (bridge *BridgeContract) Loop(ch chan<- *types.Header) {
 	defer sub.Unsubscribe()
 
 	for head := range heads {
+		bridge.lastHead.Store(head.Number.Uint64())
 		ch <- head
 	}
 	log.Error("Bridge state update loop ended")
 }
 
-// watchOptsFromHead returns watch options that start at the current chain head, together with that head.
+// watchOptsFromHead returns watch options that start watchStartMargin blocks before the current head.
 // A nil Start makes the ethclient send fromBlock 0x0, which a node that pruned its pre-merge history
-// rejects with "pruned history unavailable". A log subscription only delivers new events anyway.
-func (bridge *BridgeContract) watchOptsFromHead() (*bind.WatchOpts, uint64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	head, err := bridge.ethc.BlockNumber(ctx)
+// rejects with "pruned history unavailable". A log subscription only delivers new events anyway, but
+// the node drops logs below fromBlock, so the margin keeps a reorg right after subscribing visible.
+func (bridge *BridgeContract) watchOptsFromHead(ctx context.Context) (*bind.WatchOpts, error) {
+	head, err := bridge.blockNumber(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return &bind.WatchOpts{Context: context.Background(), Start: &head}, head, nil
+	start := watchStart(head)
+	return &bind.WatchOpts{Context: ctx, Start: &start}, nil
+}
+
+// WithdrawsLive returns true while the withdraw subscription is open and its catch-up scan finished
+func (bridge *BridgeContract) WithdrawsLive() bool {
+	return bridge.withdrawsLive.Load()
+}
+
+// blockNumber returns the current head, bounded by ethCallTimeout
+func (bridge *BridgeContract) blockNumber(ctx context.Context) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, ethCallTimeout)
+	defer cancel()
+	return bridge.ethc.BlockNumber(ctx)
+}
+
+// CheckWithdrawBlockAge returns an error wrapping ErrWithdrawTooOld if the given block is older than MaxWithdrawAge
+func (bridge *BridgeContract) CheckWithdrawBlockAge(ctx context.Context, block uint64) error {
+	ctx, cancel := context.WithTimeout(ctx, ethCallTimeout)
+	defer cancel()
+	header, err := bridge.ethc.HeaderByNumber(ctx, new(big.Int).SetUint64(block))
+	if err != nil {
+		return err
+	}
+	return checkBlockAge(block, time.Unix(int64(header.Time), 0), time.Now(), MaxWithdrawAge)
 }
 
 // SubscribeTransfers subscribes to new Transfer events on the given contract. This call blocks
@@ -219,7 +248,7 @@ func (bridge *BridgeContract) SubscribeTransfers() error {
 	sink := make(chan *tokenv1.TokenTransfer)
 
 	sub := event.Resubscribe(backOffMax, func(ctx context.Context) (event.Subscription, error) {
-		opts, _, err := bridge.watchOptsFromHead()
+		opts, err := bridge.watchOptsFromHead(ctx)
 		if err != nil {
 			log.Error("Failed to get the current block for the transfer subscription", "err", err)
 			return nil, err
@@ -249,7 +278,7 @@ func (bridge *BridgeContract) SubscribeMint() error {
 	sink := make(chan *tokenv1.TokenMint)
 
 	sub := event.Resubscribe(backOffMax, func(ctx context.Context) (event.Subscription, error) {
-		opts, _, err := bridge.watchOptsFromHead()
+		opts, err := bridge.watchOptsFromHead(ctx)
 		if err != nil {
 			log.Error("Failed to get the current block for the mint subscription", "err", err)
 			return nil, err
@@ -320,34 +349,61 @@ func (w WithdrawEvent) BlockHeight() uint64 {
 	return w.blockHeight
 }
 
-// SubscribeWithdraw subscribes to new Withdraw events on the given contract. This call blocks
-// and prints out info about any withdraw as it happened
-func (bridge *BridgeContract) SubscribeWithdraw(wc chan<- WithdrawEvent, startHeight uint64) error {
+// SubscribeWithdraw sends the Withdraw events from startHeight onwards on wc: first the ones already
+// in the chain, then new ones as they happen. This call blocks.
+//
+// A log subscription only delivers events from the moment it is opened. Each time it is (re)opened,
+// the live stream is started first and the blocks from the scan start up to the head are scanned after
+// that, so the scan overlaps the start of the stream and nothing falls in between. See withdrawScanState
+// for how the scan start moves. Events seen twice are harmless: the withdraw loop keys them by tx hash
+// and the Stellar payment is skipped when a transaction with the same memo already exists.
+func (bridge *BridgeContract) SubscribeWithdraw(ctx context.Context, wc chan<- WithdrawEvent, startHeight uint64) error {
 	log.Info("Subscribing to withdraw events", "start height", startHeight)
 	sink := make(chan *tokenv1.TokenWithdraw)
 
-	// A log subscription only delivers events from the moment it is opened. Each time it is (re)opened,
-	// first scan the blocks from scanFrom up to the current head, so withdraws made while the node was
-	// unreachable are not lost. Events seen twice are harmless: the withdraw loop keys them by tx hash
-	// and the Stellar payment is skipped when a transaction with the same memo already exists.
-	scanFrom := startHeight
-	sub := event.Resubscribe(backOffMax, func(ctx context.Context) (event.Subscription, error) {
-		watchOpts, head, err := bridge.watchOptsFromHead()
+	state := withdrawScanState{scanFrom: startHeight}
+	sub := event.Resubscribe(backOffMax, func(subCtx context.Context) (event.Subscription, error) {
+		bridge.withdrawsLive.Store(false)
+		scanFrom := state.beginSubscribe(bridge.lastHead.Load())
+
+		watchOpts, err := bridge.watchOptsFromHead(subCtx)
 		if err != nil {
 			log.Error("Failed to get the current block for the withdraw subscription", "err", err)
 			return nil, err
-		}
-		if scanFrom < head {
-			if err := bridge.FilterWithdraw(wc, scanFrom, head); err != nil {
-				return nil, err
-			}
 		}
 		sub, err := bridge.WatchWithdraw(watchOpts, sink, nil)
 		if err != nil {
 			log.Error("Subscribing to withdraw events failed", "err", err)
 			return nil, err
 		}
-		scanFrom = head
+		head, err := bridge.blockNumber(subCtx)
+		if err != nil {
+			sub.Unsubscribe()
+			log.Error("Failed to get the current block for the withdraw catch-up scan", "err", err)
+			return nil, err
+		}
+		if err := state.checkHead(head); err != nil {
+			sub.Unsubscribe()
+			log.Error("Not watching withdraws yet", "err", err)
+			return nil, err
+		}
+		next, err := bridge.FilterWithdraw(ctx, wc, scanFrom, head)
+		state.scanned(next)
+		if err != nil {
+			sub.Unsubscribe()
+			return nil, err
+		}
+		// the subscription may have ended while scanning, then events after it ended were not delivered
+		select {
+		case err := <-sub.Err():
+			sub.Unsubscribe()
+			log.Error("Withdraw subscription ended during the catch-up scan", "err", err)
+			return nil, fmt.Errorf("withdraw subscription ended during the catch-up scan: %v", err)
+		default:
+		}
+		state.setLive()
+		bridge.withdrawsLive.Store(true)
+		log.Info("Watching withdraw events", "scanned up to", head)
 		return sub, nil
 	})
 
@@ -355,24 +411,36 @@ func (bridge *BridgeContract) SubscribeWithdraw(wc chan<- WithdrawEvent, startHe
 	for {
 		select {
 		case err := <-sub.Err():
-			return err
+			bridge.withdrawsLive.Store(false)
+			return fmt.Errorf("withdraw subscription ended: %v", err)
+		case <-ctx.Done():
+			return ctx.Err()
 		case withdraw := <-sink:
 			if withdraw.Raw.Removed {
 				// ignore removed events
 				continue
 			}
 			log.Debug("Noticed withdraw event", "receiver", withdraw.Receiver, "amount", withdraw.Tokens)
-			wc <- WithdrawEvent{
-				receiver:           withdraw.Receiver,
-				amount:             withdraw.Tokens,
-				txHash:             withdraw.Raw.TxHash,
-				blockHash:          withdraw.Raw.BlockHash,
-				blockHeight:        withdraw.Raw.BlockNumber,
-				blockchain_address: withdraw.BlockchainAddress,
-				network:            withdraw.Network,
-				raw:                withdraw.Raw.Data,
+			select {
+			case wc <- newWithdrawEvent(withdraw):
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
+	}
+}
+
+// newWithdrawEvent converts a contract Withdraw event to a WithdrawEvent
+func newWithdrawEvent(withdraw *tokenv1.TokenWithdraw) WithdrawEvent {
+	return WithdrawEvent{
+		receiver:           withdraw.Receiver,
+		amount:             withdraw.Tokens,
+		txHash:             withdraw.Raw.TxHash,
+		blockHash:          withdraw.Raw.BlockHash,
+		blockHeight:        withdraw.Raw.BlockNumber,
+		blockchain_address: withdraw.BlockchainAddress,
+		network:            withdraw.Network,
+		raw:                withdraw.Raw.Data,
 	}
 }
 
@@ -421,38 +489,46 @@ func (bridge *BridgeContract) WatchWithdraw(opts *bind.WatchOpts, sink chan<- *t
 	}), nil
 }
 
-// FilterWithdraw filters Withdraw events on the given contract. This call blocks
-// and prints out info about any withdraw as it happened
-func (bridge *BridgeContract) FilterWithdraw(wc chan<- WithdrawEvent, startHeight uint64, endHeight uint64) error {
-	log.Info("Filtering to withdraw events", "start height", startHeight, "end height", endHeight)
-	filterOpts := bind.FilterOpts{
-		Start: startHeight,
-		End:   &endHeight,
+// FilterWithdraw sends the Withdraw events between startHeight and endHeight (both included) on wc.
+// The range is queried in chunks of withdrawScanChunk blocks, so nodes with a maximum eth_getLogs range
+// can serve it. It returns the first block that was not scanned yet: endHeight+1 when all chunks are
+// done, or the start of the failed chunk together with the error.
+func (bridge *BridgeContract) FilterWithdraw(ctx context.Context, wc chan<- WithdrawEvent, startHeight uint64, endHeight uint64) (uint64, error) {
+	ranges := chunkRanges(startHeight, endHeight, withdrawScanChunk)
+	if len(ranges) == 0 {
+		return startHeight, nil
 	}
-	withdrawEvent, err := bridge.tftContract.filter.FilterWithdraw(&filterOpts, nil)
+	log.Info("Filtering to withdraw events", "start height", startHeight, "end height", endHeight)
+	for _, r := range ranges {
+		if err := bridge.filterWithdrawRange(ctx, wc, r.from, r.to); err != nil {
+			log.Error("filtering withdraw events failed", "from", r.from, "to", r.to, "err", err)
+			return r.from, err
+		}
+	}
+	return endHeight + 1, nil
+}
+
+// filterWithdrawRange sends the Withdraw events between from and to (both included) on wc.
+// Only the eth_getLogs call is bounded by ethCallTimeout: sending on wc can take longer while
+// the bridge is paying out, so that only stops when ctx is done.
+func (bridge *BridgeContract) filterWithdrawRange(ctx context.Context, wc chan<- WithdrawEvent, from uint64, to uint64) error {
+	callCtx, cancel := context.WithTimeout(ctx, ethCallTimeout)
+	defer cancel()
+	withdrawEvent, err := bridge.tftContract.filter.FilterWithdraw(&bind.FilterOpts{Start: from, End: &to, Context: callCtx}, nil)
 	if err != nil {
-		log.Error("filtering withdraw events failed", "err", err)
 		return err
 	}
+	defer withdrawEvent.Close()
 
 	for withdrawEvent.Next() {
-		if withdrawEvent.Event == nil {
-			break
-		}
-
-		log.Info("Withdraw event found", "event", withdrawEvent)
-		wc <- WithdrawEvent{
-			receiver:           withdrawEvent.Event.Receiver,
-			amount:             withdrawEvent.Event.Tokens,
-			txHash:             withdrawEvent.Event.Raw.TxHash,
-			blockHash:          withdrawEvent.Event.Raw.BlockHash,
-			blockHeight:        withdrawEvent.Event.Raw.BlockNumber,
-			blockchain_address: withdrawEvent.Event.BlockchainAddress,
-			network:            withdrawEvent.Event.Network,
-			raw:                withdrawEvent.Event.Raw.Data,
+		log.Info("Withdraw event found", "tx", withdrawEvent.Event.Raw.TxHash, "height", withdrawEvent.Event.Raw.BlockNumber)
+		select {
+		case wc <- newWithdrawEvent(withdrawEvent.Event):
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	return nil
+	return withdrawEvent.Error()
 }
 
 func (bridge *BridgeContract) Mint(receiver tfeth.ERC20Address, amount *big.Int, txID string, signatures []tokenv1.Signature) error {

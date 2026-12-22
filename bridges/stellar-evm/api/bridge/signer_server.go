@@ -142,7 +142,7 @@ func (s *SignerService) Sign(ctx context.Context, request multisig.StellarSignRe
 
 	if request.Block != 0 {
 		log.Info("Validating withdrawal signing request")
-		err := s.validateWithdrawal(request, txn)
+		err := s.validateWithdrawal(ctx, request, txn)
 		if err != nil {
 			if errors.Is(err, ErrInvalidTransaction) {
 				log.Warn("Withdrawal validation error", "err", err)
@@ -195,28 +195,55 @@ func (s *SignerService) Sign(ctx context.Context, request multisig.StellarSignRe
 	return nil
 }
 
-func (s *SignerService) validateWithdrawal(request multisig.StellarSignRequest, txn *txnbuild.Transaction) error {
-	withdraw, err := s.bridgeContract.tftContract.filter.FilterWithdraw(&bind.FilterOpts{Start: request.Block}, []common.Address{request.Receiver})
-	if err != nil {
+func (s *SignerService) validateWithdrawal(ctx context.Context, request multisig.StellarSignRequest, txn *txnbuild.Transaction) error {
+	// Refuse withdraws older than MaxWithdrawAge: the check for an existing payment below relies on the
+	// bridge account history on Horizon, which does not reach back that far on public servers.
+	if err := s.bridgeContract.CheckWithdrawBlockAge(ctx, request.Block); err != nil {
+		if errors.Is(err, ErrWithdrawTooOld) {
+			return errors.Wrap(ErrInvalidTransaction, err.Error())
+		}
 		return err
 	}
 
-	if !withdraw.Next() {
-		return fmt.Errorf("no withdraw event found")
-	}
-	ethereumTransactionHash, _ := strings.CutPrefix(withdraw.Event.Raw.TxHash.Hex(), "0x")
-
-	amount := withdraw.Event.Tokens.Int64()
-	log.Info("validating withdrawal", "amount", stellar.StroopsToDecimal(amount), "receiver", withdraw.Event.BlockchainAddress, "tx", ethereumTransactionHash)
 	memo, err := stellar.ExtractMemoFromTx(txn)
 	if err != nil {
 		log.Warn("Unable to extract the memo from the supplied transaction", "err", err)
 		return errors.Wrap(ErrInvalidTransaction, "Unable to extract the memo from the supplied transaction")
 	}
-	if memo != ethereumTransactionHash {
-		log.Warn("The supplied memo and the ethereum transaction do not match", "memo", memo, "tx", ethereumTransactionHash)
+
+	// The memo is the hash of the ethereum transaction: find exactly that withdraw in the requested block
+	callCtx, cancel := context.WithTimeout(ctx, ethCallTimeout)
+	defer cancel()
+	withdraw, err := s.bridgeContract.tftContract.filter.FilterWithdraw(&bind.FilterOpts{Start: request.Block, End: &request.Block, Context: callCtx}, []common.Address{request.Receiver})
+	if err != nil {
+		return err
+	}
+	defer withdraw.Close()
+
+	var event *tokenv1.TokenWithdraw
+	found := false
+	for withdraw.Next() {
+		found = true
+		hash, _ := strings.CutPrefix(withdraw.Event.Raw.TxHash.Hex(), "0x")
+		if hash == memo {
+			event = withdraw.Event
+			break
+		}
+	}
+	if err := withdraw.Error(); err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("no withdraw event found")
+	}
+	if event == nil {
+		log.Warn("The supplied memo does not match a withdraw of this receiver in the requested block", "memo", memo, "block", request.Block)
 		return errors.Wrap(ErrInvalidTransaction, "The supplied memo and the ethereum transaction do not match")
 	}
+	ethereumTransactionHash := memo
+
+	amount := event.Tokens.Int64()
+	log.Info("validating withdrawal", "amount", stellar.StroopsToDecimal(amount), "receiver", event.BlockchainAddress, "tx", ethereumTransactionHash)
 	withdrawalAlreadyExecuted, err := s.stellarWallet.TransactionStorage.TransactionWithMemoExists(memo)
 	if err != nil {
 		return err
@@ -255,12 +282,12 @@ func (s *SignerService) validateWithdrawal(request multisig.StellarSignRequest, 
 			continue
 		}
 
-		if acc.Address() != withdraw.Event.BlockchainAddress {
-			return errors.Wrapf(ErrInvalidTransaction, "destination is not correct, got %s, need %s", acc.Address(), withdraw.Event.BlockchainAddress)
+		if acc.Address() != event.BlockchainAddress {
+			return errors.Wrapf(ErrInvalidTransaction, "destination is not correct, got %s, need %s", acc.Address(), event.BlockchainAddress)
 		}
 
 		if int64(paymentOperation.Amount) != amount {
-			return fmt.Errorf("amount is not correct, received %d, need %d", paymentOperation.Amount, xdr.Int64(withdraw.Event.Tokens.Int64()))
+			return fmt.Errorf("amount is not correct, received %d, need %d", paymentOperation.Amount, xdr.Int64(event.Tokens.Int64()))
 		}
 	}
 	if !feePaymentPresent {
