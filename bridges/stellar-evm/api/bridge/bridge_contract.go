@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -17,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/threefoldfoundation/tft/bridges/stellar-evm/contracts/tokenv1"
 	tfeth "github.com/threefoldfoundation/tft/bridges/stellar-evm/eth"
@@ -563,11 +565,25 @@ func (bridge *BridgeContract) mint(receiver tfeth.ERC20Address, amount *big.Int,
 		Context: ctx, From: accountAddress,
 		Signer: bridge.getSignerFunc(),
 		Value:  nil, Nonce: nil, GasLimit: gasLimit, GasPrice: gas,
+		NoSend: true,
+	}
+
+	tx, err := bridge.tftContract.transactor.MintTokens(opts, common.Address(receiver), amount, txID, signatures)
+	if err != nil {
+		return err
+	}
+
+	// A mint that would revert is not sent, so retrying it does not cost gas
+	_, err = bridge.ethc.CallContract(ctx, ethereum.CallMsg{From: accountAddress, To: tx.To(), Gas: tx.Gas(), Data: tx.Data()}, nil)
+	if err != nil {
+		if reason := bridge.tftContract.revertReason(err); reason != "" {
+			return fmt.Errorf("mint not sent, the call fails: %w: %s", err, reason)
+		}
+		return err
 	}
 
 	log.Info("Submitting transaction to token contract", "tokenaddress", bridge.networkConfig.ContractAddress)
-	tx, err := bridge.tftContract.transactor.MintTokens(opts, common.Address(receiver), amount, txID, signatures)
-	if err != nil {
+	if err := bridge.ethc.SendTransaction(ctx, tx); err != nil {
 		return err
 	}
 
@@ -578,8 +594,27 @@ func (bridge *BridgeContract) mint(receiver tfeth.ERC20Address, amount *big.Int,
 	}
 
 	log.Debug("Transaction mined", "tx", tx.Hash().Hex(), "block", r.BlockNumber, "gas", r.GasUsed, "status", r.Status)
+	if r.Status != types.ReceiptStatusSuccessful {
+		return fmt.Errorf("mint transaction %s reverted", tx.Hash().Hex())
+	}
 
 	return nil
+}
+
+// revertReason decodes the custom contract error in a failed call, nodes return it only as data.
+// It returns "" if there is none.
+func (c *Contract) revertReason(err error) string {
+	var dataErr rpc.DataError
+	if !errors.As(err, &dataErr) {
+		return ""
+	}
+	data, _ := dataErr.ErrorData().(string)
+	for name, abiErr := range c.abi.Errors {
+		if args, err := abiErr.Unpack(common.FromHex(data)); err == nil {
+			return fmt.Sprintf("%s%v", name, args)
+		}
+	}
+	return ""
 }
 
 func (bridge *BridgeContract) IsMintTxID(txID string) (bool, error) {

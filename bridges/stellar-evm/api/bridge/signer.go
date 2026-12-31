@@ -99,6 +99,8 @@ type SignersClient struct {
 	router routing.PeerRouting
 	client *gorpc.Client
 	relay  *peer.AddrInfo
+
+	askMint func(ctx context.Context, id peer.ID, signRequest EthSignRequest) (*EthSignResponse, error) // signMint, replaced in tests
 }
 
 type response struct {
@@ -116,13 +118,15 @@ type ethResponse struct {
 // NewSignersClient creates a signer client to ask cosigners to sign
 func NewSignersClient(host host.Host, router routing.PeerRouting, cosigners []peer.ID, relay *peer.AddrInfo) *SignersClient {
 
-	return &SignersClient{
+	s := &SignersClient{
 		client: gorpc.NewClient(host, Protocol),
 		host:   host,
 		router: router,
 		peers:  cosigners,
 		relay:  relay,
 	}
+	s.askMint = s.signMint
+	return s
 }
 
 func (s *SignersClient) Sign(ctx context.Context, signRequest multisig.StellarSignRequest) ([]multisig.StellarSignResponse, error) {
@@ -207,7 +211,9 @@ func (s *SignersClient) sign(ctx context.Context, id peer.ID, signRequest multis
 	return &response, nil
 }
 
-func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest) ([]EthSignResponse, error) {
+// SignMint asks the cosigners to sign a mint and passes every answer to accept, until accept took
+// RequiredSignatures of them. An answer accept returns an error for does not count.
+func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest, accept func(EthSignResponse) error) error {
 	// cancel context after 30 seconds
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -218,7 +224,7 @@ func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest
 		responseChannels = append(responseChannels, respCh)
 		go func(peerID peer.ID, ch chan ethResponse) {
 			defer close(ch)
-			answer, err := s.signMint(ctxWithTimeout, peerID, signRequest)
+			answer, err := s.askMint(ctxWithTimeout, peerID, signRequest)
 
 			select {
 			case <-ctxWithTimeout.Done():
@@ -228,11 +234,11 @@ func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest
 
 	}
 
-	var results []EthSignResponse
+	valid := 0
 
 	for len(responseChannels) > 0 {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		receivedFrom := -1
 	responsechannelsLoop:
@@ -244,8 +250,12 @@ func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest
 					log.Error("failed to get signature", "peerID", reply.peer, "err", reply.err.Error())
 				} else {
 					if reply.answer != nil {
-						log.Info("got a valid reply from a signer")
-						results = append(results, *reply.answer)
+						if err := accept(*reply.answer); err != nil {
+							log.Warn("ignoring mint signature", "peerID", reply.peer, "who", reply.answer.Who, "err", err)
+						} else {
+							log.Info("got a valid reply from a signer")
+							valid++
+						}
 					}
 				}
 				break responsechannelsLoop
@@ -257,7 +267,7 @@ func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest
 			responseChannels[receivedFrom] = responseChannels[len(responseChannels)-1]
 			responseChannels = responseChannels[:len(responseChannels)-1]
 			//check if we have enough signatures
-			if len(results) == int(signRequest.RequiredSignatures) {
+			if valid >= int(signRequest.RequiredSignatures) {
 				break
 			}
 		} else {
@@ -266,11 +276,12 @@ func (s *SignersClient) SignMint(ctx context.Context, signRequest EthSignRequest
 
 	}
 
-	if len(results) != int(signRequest.RequiredSignatures) {
-		return nil, fmt.Errorf("required number of signatures is not met")
+	if valid < int(signRequest.RequiredSignatures) {
+		log.Warn("not enough mint signatures", "txid", signRequest.TxId, "valid", valid, "required", signRequest.RequiredSignatures)
+		return fmt.Errorf("required number of signatures is not met")
 	}
 
-	return results, nil
+	return nil
 }
 
 func (s *SignersClient) signMint(ctx context.Context, id peer.ID, signRequest EthSignRequest) (*EthSignResponse, error) {

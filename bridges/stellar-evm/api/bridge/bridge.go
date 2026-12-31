@@ -14,7 +14,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/routing"
-	"github.com/threefoldfoundation/tft/bridges/stellar-evm/contracts/tokenv1"
 	"github.com/threefoldfoundation/tft/bridges/stellar-evm/eth"
 	"github.com/threefoldfoundation/tft/bridges/stellar-evm/faults"
 	"github.com/threefoldfoundation/tft/bridges/stellar-evm/p2p"
@@ -141,13 +140,11 @@ func (bridge *Bridge) mint(receiver eth.ERC20Address, depositedAmount *big.Int, 
 	}
 	log.Debug("required signature count", "count", requiredSignatureCount)
 
-	res, err := bridge.signersClient.SignMint(context.Background(), EthSignRequest{
-		Receiver: common.BytesToAddress(receiver[:]),
-		Amount:   amount.Int64(),
-		TxId:     txID,
-		// subtract 1 from the required signature count, because the master signature is already included
-		RequiredSignatures: requiredSignatureCount.Sub(requiredSignatureCount, big.NewInt(1)).Int64(),
-	})
+	signers, err := bridge.bridgeContract.GetSigners()
+	if err != nil {
+		return err
+	}
+	signatures, err := newMintSignatures(signers, common.Address(receiver), amount, txID)
 	if err != nil {
 		return err
 	}
@@ -158,26 +155,25 @@ func (bridge *Bridge) mint(receiver eth.ERC20Address, depositedAmount *big.Int, 
 		return err
 	}
 
-	// Append to the signatures array
-	res = append(res, EthSignResponse{Who: bridge.GetClient().address, Signature: signature})
-
-	signers, err := bridge.bridgeContract.GetSigners()
-	if err != nil {
-		return err
+	if err := signatures.add(signature); err != nil {
+		log.Warn("the master signature does not count for this mint", "err", err)
 	}
 
-	orderderedSignatures := make([]tokenv1.Signature, len(signers))
-	for i := 0; i < len(signers); i++ {
-		for _, sign := range res {
-			if sign.Who == signers[i] {
-				orderderedSignatures[i] = sign.Signature
-			}
+	if missing := requiredSignatureCount.Int64() - int64(signatures.count); missing > 0 {
+		err = bridge.signersClient.SignMint(context.Background(), EthSignRequest{
+			Receiver:           common.BytesToAddress(receiver[:]),
+			Amount:             amount.Int64(),
+			TxId:               txID,
+			RequiredSignatures: missing,
+		}, func(answer EthSignResponse) error { return signatures.add(answer.Signature) })
+		if err != nil {
+			return err
 		}
 	}
 
-	log.Debug("total signatures count", "count", len(orderderedSignatures))
+	log.Debug("total signatures count", "count", len(signatures.ordered))
 
-	return bridge.bridgeContract.Mint(receiver, amount, txID, orderderedSignatures)
+	return bridge.bridgeContract.Mint(receiver, amount, txID, signatures.ordered)
 }
 
 // GetClient returns bridgecontract lightclient
