@@ -55,6 +55,7 @@ type Node struct {
 	abi     *abi.ABI
 	fork    byte
 
+	Chain          *Chain // serves calls and transactions, set before Serve; without it they fail
 	MaxRange       uint64
 	FailLogs       int
 	FailLogsFn     func(from, to uint64) error // called under the lock

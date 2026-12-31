@@ -4,6 +4,7 @@ package bridge
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,7 @@ var testReceiver = common.HexToHash("0x1111")
 type rig struct {
 	t      *testing.T
 	n      *fakeeth.Node
+	chain  *fakeeth.Chain // only in a rig for mints
 	bc     *BridgeContract
 	wc     chan WithdrawEvent
 	gate   sync.Mutex // held while the consumer is stalled
@@ -53,7 +55,15 @@ type rig struct {
 
 // newRig starts a fake node at testHead and a BridgeContract connected to it, with the head loop running
 func newRig(t *testing.T) *rig {
+	key, _ := crypto.GenerateKey()
+	cfg, _ := tfeth.GetEthNetworkConfiguration("hardhat")
+	return startRig(t, key, cfg, nil)
+}
+
+// startRig is newRig with a given eth account, network and chain
+func startRig(t *testing.T, key *ecdsa.PrivateKey, cfg tfeth.NetworkConfiguration, chain *fakeeth.Chain) *rig {
 	n := fakeeth.New(testHead)
+	n.Chain = chain
 	url, stop, err := n.Serve("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -62,13 +72,11 @@ func newRig(t *testing.T) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, _ := crypto.GenerateKey()
-	cfg, _ := tfeth.GetEthNetworkConfiguration("hardhat")
 	tft, err := createTft20Contract(cfg, cl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{t: t, n: n, wc: make(chan WithdrawEvent), got: map[common.Hash]int{}, ended: make(chan error, 1)}
+	r := &rig{t: t, n: n, chain: chain, wc: make(chan WithdrawEvent), got: map[common.Hash]int{}, ended: make(chan error, 1)}
 	r.bc = &BridgeContract{networkName: "hardhat", networkConfig: cfg, tftContract: tft,
 		ethc: &EthClient{Client: cl, privateKey: key, address: crypto.PubkeyToAddress(key.PublicKey)}}
 	ctx, cancel := context.WithCancel(context.Background())
